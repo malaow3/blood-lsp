@@ -228,6 +228,60 @@ fn complete_dot_chain(
         }
     }
 
+    // 2b. Compiler-harvested std signatures under `receiver` (fills in
+    // everything the hand-written table omits, e.g. `std.bytes.Bytes.from_vec`).
+    for (label, sig) in workspace.std_sig_children(receiver) {
+        if !seen.insert(label.clone()) {
+            continue;
+        }
+        match sig {
+            Some(sig) => {
+                let s = sig.signature.as_str();
+                let kind = if s.starts_with("pub const ") {
+                    CompletionItemKind::CONSTANT
+                } else if s.starts_with("pub struct ") || s.starts_with("pub linear struct ") {
+                    CompletionItemKind::STRUCT
+                } else if s.starts_with("pub enum ") {
+                    CompletionItemKind::ENUM
+                } else if s.starts_with("pub trait ")
+                    || s.starts_with("pub service ")
+                    || s.starts_with("pub shareable ")
+                    || s.starts_with("pub extern service ")
+                    || s.starts_with("pub layer ")
+                {
+                    CompletionItemKind::INTERFACE
+                } else if s.starts_with("pub type ") {
+                    CompletionItemKind::TYPE_PARAMETER
+                } else if sig.receiver_base.is_some() {
+                    CompletionItemKind::METHOD
+                } else {
+                    CompletionItemKind::FUNCTION
+                };
+                items.push(CompletionItem {
+                    label: label.clone(),
+                    kind: Some(kind),
+                    detail: Some(sig.signature.clone()),
+                    sort_text: Some(format!("0_{label}")),
+                    ..Default::default()
+                });
+            }
+            None => {
+                let is_type = label.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+                items.push(CompletionItem {
+                    label: label.clone(),
+                    kind: Some(if is_type {
+                        CompletionItemKind::STRUCT
+                    } else {
+                        CompletionItemKind::MODULE
+                    }),
+                    detail: Some(format!("{receiver}.{label}")),
+                    sort_text: Some(format!("0_{label}")),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     // 3. Workspace namespace members (`hello.` -> functions/structs/enums in namespace `hello`)
     for entry in workspace.docs.iter() {
         let parsed = &entry.value().parsed;
@@ -288,6 +342,24 @@ fn complete_dot_chain(
                 if seen.insert(m.name.clone()) {
                     items.push(decl_to_completion(&m));
                 }
+            }
+        }
+
+        // Std-signature methods for the receiver type (numeric conversions
+        // like `to_i32`, per-type methods the builtin table does not list).
+        let recv_base = crate::workspace::receiver_base_name(&inferred_ty);
+        for sig in workspace.std_methods_for_receiver(&recv_base) {
+            let Some(method) = &sig.method_name else {
+                continue;
+            };
+            if seen.insert(method.clone()) {
+                items.push(CompletionItem {
+                    label: method.clone(),
+                    kind: Some(CompletionItemKind::METHOD),
+                    detail: Some(sig.signature.clone()),
+                    sort_text: Some(format!("1_{}", method)),
+                    ..Default::default()
+                });
             }
         }
 
@@ -567,5 +639,94 @@ pub fn demo() {
         assert!(std_labels.contains(&"Fs"));
         assert!(std_labels.contains(&"Stdio"));
         assert!(std_labels.contains(&"Host"));
+    }
+
+    #[test]
+    fn completes_numeric_conversions_from_std_sigs() {
+        let ws = Workspace::new();
+        // Verbatim-shaped signatures from Blood 0.0.19 `blood map --sig 'std.*'`.
+        let sigs = concat!(
+            "  pub fn std.i64.to_i32(x: i64) -> i32 = @intrinsic(\"cast\")\n",
+            "  pub fn std.i64.to_i64(x: i64) -> i64 = @intrinsic(\"cast\")\n",
+            "  pub fn std.i64.to_u64(x: i64) -> u64 = @intrinsic(\"cast\")\n",
+        );
+        ws.set_std_sigs(crate::stdsig::parse_map_sig_output(sigs));
+        let uri = Url::parse("file:///tmp/test2.blood").unwrap();
+        let src = "namespace demo\n\npub fn demo() {\n    let n: i64 = 3\n    let m = n.to_\n}\n";
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("n.to_").unwrap() + 5);
+        let items = provide_completions(&ws, &doc, pos);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"to_i32"), "labels: {labels:?}");
+        assert!(labels.contains(&"to_i64"), "labels: {labels:?}");
+        assert!(labels.contains(&"to_u64"), "labels: {labels:?}");
+    }
+
+    #[test]
+    fn completes_std_type_members_from_std_sigs() {
+        let ws = Workspace::new();
+        let sigs = concat!(
+            "  pub fn std.bytes.Bytes.from_vec(move v: Vec<u8>) -> std.bytes.Bytes\n",
+            "  pub fn std.bytes.Bytes.into_vec(move b: std.bytes.Bytes) -> Vec<u8>\n",
+            "  pub fn std.bytes.Bytes.new() -> std.bytes.Bytes\n",
+            "  pub fn std.bytes.of_str(s: str) -> Vec<u8>\n",
+            "  pub fn std.Vec.from_slice<T: std.Clone>(xs: [T]) -> Vec<T>\n",
+        );
+        ws.set_std_sigs(crate::stdsig::parse_map_sig_output(sigs));
+        let uri = Url::parse("file:///tmp/test3.blood").unwrap();
+        let src = concat!(
+            "namespace demo\n\n",
+            "pub fn demo() {\n",
+            "    let a = std.bytes.Bytes.\n",
+            "    let b = std.bytes.\n",
+            "    let c = Vec.\n",
+            "}\n",
+        );
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+
+        let items_at = |needle: &str| -> Vec<String> {
+            let off = src.find(needle).unwrap() + needle.len();
+            let pos = doc.parsed.line_index.offset_to_position(&doc.text, off);
+            provide_completions(&ws, &doc, pos)
+                .into_iter()
+                .map(|i| i.label)
+                .collect()
+        };
+
+        let bytes_labels = items_at("std.bytes.Bytes.");
+        assert!(
+            bytes_labels.iter().any(|l| l == "from_vec"),
+            "bytes_labels: {bytes_labels:?}"
+        );
+        assert!(
+            bytes_labels.iter().any(|l| l == "into_vec"),
+            "bytes_labels: {bytes_labels:?}"
+        );
+        assert!(
+            bytes_labels.iter().any(|l| l == "new"),
+            "bytes_labels: {bytes_labels:?}"
+        );
+
+        let mod_labels = items_at("std.bytes.");
+        assert!(
+            mod_labels.iter().any(|l| l == "Bytes"),
+            "mod_labels: {mod_labels:?}"
+        );
+        assert!(
+            mod_labels.iter().any(|l| l == "of_str"),
+            "mod_labels: {mod_labels:?}"
+        );
+
+        // Prelude-rooted spelling (`Vec.` finds `std.Vec.*`).
+        let vec_labels = items_at("Vec.");
+        assert!(
+            vec_labels.iter().any(|l| l == "from_slice"),
+            "vec_labels: {vec_labels:?}"
+        );
     }
 }

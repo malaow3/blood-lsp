@@ -45,7 +45,7 @@ Both editor extensions also support switching directly to native `blood lsp` mod
 | LSP 3.17 Capability | Native `blood lsp` | `blood-lsp` (Hybrid) |
 | --- | :---: | :---: |
 | Live Compiler Diagnostics (`publishDiagnostics`) | Yes | Yes (streamed from `blood lsp`) |
-| Hover (`textDocument/hover`) | Yes | Yes (compiler-exact + keywords, `@` attrs, `std.*`) |
+| Hover (`textDocument/hover`) | Yes | Yes (compiler-exact + keywords, `@` attrs, `std.*` signatures, locals inferred locally) |
 | Go to Definition (`textDocument/definition`) | Yes | Yes (compiler-exact + local/field/variant fallback) |
 | Document Symbols (`textDocument/documentSymbol`) | Yes | Yes |
 | Workspace Symbols (`workspace/symbol`) | Yes | Yes |
@@ -55,7 +55,7 @@ Both editor extensions also support switching directly to native `blood lsp` mod
 | Rename Symbol (`prepareRename` / `rename`) | — | Yes (workspace-wide `WorkspaceEdit`) |
 | Signature Help (`textDocument/signatureHelp`) | — | Yes (workspace functions + `std.*`, active parameter tracking) |
 | Code Actions (`textDocument/codeAction`) | — | Yes (`let mut` -> `let`, `.len` -> `.len()`, `::` -> `.`, `@derive(Clone)` fix, test stub, `provide` wrapper) |
-| Inlay Hints (`textDocument/inlayHint`) | — | Yes (inferred `let` types + call parameter names & `mut`/`move`) |
+| Inlay Hints (`textDocument/inlayHint`) | — | Yes (inferred `let`/`for`/pattern binding types + call parameter names & `mut`/`move`) |
 | Semantic Tokens (`semanticTokens/full`) | — | Yes |
 | Document Highlight (`documentHighlight`) | — | Yes (Read vs Write classification) |
 | CodeLens (`textDocument/codeLens`) | — | Yes (`▶ Run Test "..."`, `▶ Run`, `Check`) |

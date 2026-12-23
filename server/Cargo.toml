@@ -1,6 +1,6 @@
 [package]
 name = "blood-lsp"
-version = "0.1.0"
+version = "0.2.7"
 edition = "2021"
 authors = ["Chetan Conikee <conikee@gmail.com>"]
 description = "Hybrid Language Server Protocol (LSP 3.17) server for the Blood programming language"

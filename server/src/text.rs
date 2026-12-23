@@ -190,6 +190,11 @@ pub fn dot_prefix_before_offset(text: &str, offset: usize) -> Option<(String, St
             start -= 1;
         } else if depth > 0 || is_ident_continue(ch) || ch == '.' || ch == '#' {
             start -= 1;
+        } else if ch == '?' && !(start >= 2 && bytes[start - 2] == b'?') {
+            // Try-propagate postfix (`expr?.field`): keep it in the receiver
+            // so inference unwraps Result/Option. `??` is the fallback
+            // operator and stays a boundary.
+            start -= 1;
         } else {
             break;
         }
@@ -213,6 +218,15 @@ mod tests {
         // `let b = "` (9) + `😀` (2 UTF-16 units) = 11
         assert_eq!(pos.character, 11);
         assert_eq!(idx.position_to_offset(src, pos), ok_byte);
+    }
+
+    #[test]
+    fn dot_prefix_includes_try_propagate() {
+        let src = "let b = m.get_cloned(\"x\")?.na";
+        assert_eq!(
+            dot_prefix_before_offset(src, src.len()),
+            Some(("m.get_cloned(\"x\")?".to_string(), "na".to_string()))
+        );
     }
 
     #[test]
