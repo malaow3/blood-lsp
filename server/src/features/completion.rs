@@ -291,6 +291,24 @@ fn complete_dot_chain(
             }
         }
 
+        // Std-signature methods for the receiver type (numeric conversions
+        // like `to_i32`, per-type methods the builtin table does not list).
+        let recv_base = crate::workspace::receiver_base_name(&inferred_ty);
+        for sig in workspace.std_methods_for_receiver(&recv_base) {
+            let Some(method) = &sig.method_name else {
+                continue;
+            };
+            if seen.insert(method.clone()) {
+                items.push(CompletionItem {
+                    label: method.clone(),
+                    kind: Some(CompletionItemKind::METHOD),
+                    detail: Some(sig.signature.clone()),
+                    sort_text: Some(format!("1_{}", method)),
+                    ..Default::default()
+                });
+            }
+        }
+
         // Builtin methods for `str`, `Vec`, `Map`, `Set`, `Bytes`, `Option`, `Result`, numbers
         for m in methods_for_type(&inferred_ty) {
             if seen.insert(m.name.to_string()) {
@@ -567,5 +585,30 @@ pub fn demo() {
         assert!(std_labels.contains(&"Fs"));
         assert!(std_labels.contains(&"Stdio"));
         assert!(std_labels.contains(&"Host"));
+    }
+
+    #[test]
+    fn completes_numeric_conversions_from_std_sigs() {
+        let ws = Workspace::new();
+        // Verbatim-shaped signatures from Blood 0.0.19 `blood map --sig 'std.*'`.
+        let sigs = concat!(
+            "  pub fn std.i64.to_i32(x: i64) -> i32 = @intrinsic(\"cast\")\n",
+            "  pub fn std.i64.to_i64(x: i64) -> i64 = @intrinsic(\"cast\")\n",
+            "  pub fn std.i64.to_u64(x: i64) -> u64 = @intrinsic(\"cast\")\n",
+        );
+        ws.set_std_sigs(crate::stdsig::parse_map_sig_output(sigs));
+        let uri = Url::parse("file:///tmp/test2.blood").unwrap();
+        let src = "namespace demo\n\npub fn demo() {\n    let n: i64 = 3\n    let m = n.to_\n}\n";
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("n.to_").unwrap() + 5);
+        let items = provide_completions(&ws, &doc, pos);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"to_i32"), "labels: {labels:?}");
+        assert!(labels.contains(&"to_i64"), "labels: {labels:?}");
+        assert!(labels.contains(&"to_u64"), "labels: {labels:?}");
     }
 }

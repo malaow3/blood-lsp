@@ -123,6 +123,10 @@ pub struct LocalBinding {
     pub name: String,
     pub explicit_type: Option<String>,
     pub inferred_type: Option<String>,
+    /// Destructuring applied to `rhs_expr` before this binding receives its
+    /// value: `some`, `ok`, `err`, `field:<name>`, or `tuple:<index>`.
+    /// `None` for a plain `let name = expr` (value used as-is).
+    pub pattern: Option<String>,
     pub rhs_expr: String,
     pub start: usize,
     pub end: usize,
@@ -847,15 +851,61 @@ pub fn parse_document(src: &str) -> ParsedDoc {
 
         // Local `let` bindings inside function / test bodies
         if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "let" {
-            if let Some(binding) = parse_let_binding(
+            locals.extend(parse_let_binding(
                 src,
                 &tokens,
                 &code_indices,
                 ci,
                 *scope_stack.last().unwrap(),
-            ) {
-                locals.push(binding);
+            ));
+        }
+
+        // `for x in xs { ... }` bindings
+        if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "for" {
+            locals.extend(parse_for_binding(
+                src,
+                &tokens,
+                &code_indices,
+                ci,
+                *scope_stack.last().unwrap(),
+                &brace_matches,
+            ));
+        }
+
+        // `Pattern => expr` bindings: match/catch arms destructured, brace
+        // closures `{ x => ... }` get parameter bindings instead - the
+        // enclosing brace kind decides which (a closure brace is a Block,
+        // a match/catch brace is not).
+        if brace_depth > 0 && tok.text == "=>" {
+            if enclosing_is_match_or_catch(&tokens, &code_indices, ci) {
+                locals.extend(parse_match_arm_bindings(
+                    src,
+                    &tokens,
+                    &code_indices,
+                    ci,
+                    *scope_stack.last().unwrap(),
+                ));
+            } else {
+                locals.extend(parse_closure_binding(
+                    src,
+                    &tokens,
+                    &code_indices,
+                    ci,
+                    &brace_matches,
+                ));
             }
+        }
+
+        // Legacy pipe closures `|x: T| -> R { ... }` parameter bindings
+        if brace_depth > 0 && tok.text == "|" {
+            locals.extend(parse_pipe_closure_binding(
+                src,
+                &tokens,
+                &code_indices,
+                ci,
+                *scope_stack.last().unwrap(),
+                &brace_matches,
+            ));
         }
 
         // Function / method call sites `foo(...)` or `obj.bar(...)`
@@ -1853,22 +1903,72 @@ fn parse_let_binding(
     code_indices: &[usize],
     let_ci: usize,
     scope: (usize, usize),
-) -> Option<LocalBinding> {
+) -> Vec<LocalBinding> {
     let mut i = let_ci + 1;
     if i >= code_indices.len() {
-        return None;
+        return Vec::new();
     }
     // Tolerate invalid `let mut x` so our quick fix & binding analysis still work
     if tokens[code_indices[i]].text == "mut" {
         i += 1;
     }
     if i >= code_indices.len() {
-        return None;
+        return Vec::new();
     }
+    let pat_start_ci = i;
+    let first = &tokens[code_indices[i]];
+    let simple = matches!(first.kind, TokenKind::Ident | TokenKind::RawIdent)
+        && first.text != "_"
+        && matches!(
+            tokens.get(code_indices[i + 1]).map(|t| t.text.as_str()),
+            None | Some(":") | Some("=")
+        );
+
+    if !simple {
+        // Destructuring pattern: `let .Some(v) = opt`, `let Shape.Line { a, b } = s`,
+        // `let (a, b) = pair`. Collect lowercase idents until the top-level `=`.
+        let mut depth = 0i32;
+        let mut j = pat_start_ci;
+        while j < code_indices.len() {
+            let t = &tokens[code_indices[j]];
+            if depth == 0 && t.text == "=" {
+                break;
+            }
+            match t.text.as_str() {
+                "(" | "{" | "[" | "<" => depth += 1,
+                ")" | "}" | "]" | ">" => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= code_indices.len() || j + 1 >= code_indices.len() {
+            return Vec::new();
+        }
+        let pat_start = tokens[code_indices[pat_start_ci]].start;
+        let pat_end = tokens[code_indices[j]].start;
+        let pattern_text = &src[pat_start..pat_end];
+        let rhs_start = tokens[code_indices[j + 1]].start;
+        let line_end = src[rhs_start..]
+            .find('\n')
+            .map(|o| rhs_start + o)
+            .unwrap_or(src.len());
+        let rhs_raw = src[rhs_start..line_end].trim();
+        let rhs_expr = clean_rhs(rhs_raw);
+        return collect_pattern_bindings(
+            src,
+            tokens,
+            code_indices,
+            pat_start_ci,
+            j,
+            pattern_text,
+            &rhs_expr,
+            tokens[code_indices[let_ci]].start,
+            line_end,
+            scope,
+        );
+    }
+
     let name_tok = &tokens[code_indices[i]];
-    if !matches!(name_tok.kind, TokenKind::Ident | TokenKind::RawIdent) || name_tok.text == "_" {
-        return None;
-    }
     i += 1;
 
     let mut explicit_type = None;
@@ -1889,11 +1989,11 @@ fn parse_let_binding(
     }
 
     if i >= code_indices.len() || tokens[code_indices[i]].text != "=" {
-        return None;
+        return Vec::new();
     }
     i += 1;
     if i >= code_indices.len() {
-        return None;
+        return Vec::new();
     }
 
     let rhs_start = tokens[code_indices[i]].start;
@@ -1902,22 +2002,17 @@ fn parse_let_binding(
         .map(|o| rhs_start + o)
         .unwrap_or(src.len());
     let rhs_raw = src[rhs_start..line_end].trim();
-    let rhs_expr = rhs_raw
-        .split("//")
-        .next()
-        .unwrap_or(rhs_raw)
-        .trim()
-        .trim_end_matches(';')
-        .to_string();
+    let rhs_expr = clean_rhs(rhs_raw);
 
     let inferred_type = explicit_type
         .clone()
         .or_else(|| infer_literal_type(&rhs_expr));
 
-    Some(LocalBinding {
+    vec![LocalBinding {
         name: name_tok.text.clone(),
         explicit_type,
         inferred_type,
+        pattern: None,
         rhs_expr,
         start: tokens[code_indices[let_ci]].start,
         end: line_end,
@@ -1925,7 +2020,507 @@ fn parse_let_binding(
         name_end: name_tok.end,
         scope_start: scope.0,
         scope_end: scope.1,
-    })
+    }]
+}
+
+fn clean_rhs(rhs_raw: &str) -> String {
+    rhs_raw
+        .split("//")
+        .next()
+        .unwrap_or(rhs_raw)
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_string()
+}
+
+/// Build one binding per lowercase identifier in a pattern token range
+/// `[from_ci, to_ci)`, classifying the destructuring applied to `rhs_expr`.
+#[allow(clippy::too_many_arguments)]
+fn collect_pattern_bindings(
+    src: &str,
+    tokens: &[Token],
+    code_indices: &[usize],
+    from_ci: usize,
+    to_ci: usize,
+    pattern_text: &str,
+    rhs_expr: &str,
+    start: usize,
+    end: usize,
+    scope: (usize, usize),
+) -> Vec<LocalBinding> {
+    let is_tuple = pattern_text.trim_start().starts_with('(');
+    let base_pattern: Option<String> = if pattern_text.contains(".Some") {
+        Some("some".to_string())
+    } else if pattern_text.contains(".Ok") {
+        Some("ok".to_string())
+    } else if pattern_text.contains(".Err") {
+        Some("err".to_string())
+    } else {
+        None
+    };
+    let is_struct_pat = pattern_text.contains('{');
+
+    let mut out = Vec::new();
+    let mut tuple_index = 0usize;
+    let mut prev_text = "";
+    for ci in from_ci..to_ci.min(code_indices.len()) {
+        let t = &tokens[code_indices[ci]];
+        let is_binding_ident = matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent)
+            && t.text != "_"
+            && t.text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+            && prev_text != ".";
+        if is_binding_ident {
+            let pattern = if is_struct_pat {
+                Some(format!("field:{}", t.text))
+            } else if is_tuple {
+                let p = format!("tuple:{tuple_index}");
+                tuple_index += 1;
+                Some(p)
+            } else {
+                base_pattern.clone()
+            };
+            let inferred_type = if pattern.is_none() {
+                infer_literal_type(rhs_expr)
+            } else {
+                None
+            };
+            out.push(LocalBinding {
+                name: t.text.clone(),
+                explicit_type: None,
+                inferred_type,
+                pattern,
+                rhs_expr: rhs_expr.to_string(),
+                start,
+                end,
+                name_start: t.start,
+                name_end: t.end,
+                scope_start: scope.0,
+                scope_end: scope.1,
+            });
+            let _ = src;
+        }
+        prev_text = t.text.as_str();
+    }
+    out
+}
+
+fn parse_for_binding(
+    src: &str,
+    tokens: &[Token],
+    code_indices: &[usize],
+    for_ci: usize,
+    scope: (usize, usize),
+    brace_matches: &std::collections::HashMap<usize, usize>,
+) -> Vec<LocalBinding> {
+    let mut i = for_ci + 1;
+    if i < code_indices.len() && tokens[code_indices[i]].text == "mut" {
+        i += 1;
+    }
+    if i >= code_indices.len() {
+        return Vec::new();
+    }
+    // Pattern (usually a single ident) until the top-level `in`.
+    let pat_start_ci = i;
+    let mut depth = 0i32;
+    let mut j = i;
+    while j < code_indices.len() {
+        let t = &tokens[code_indices[j]];
+        if depth == 0 && t.text == "in" {
+            break;
+        }
+        match t.text.as_str() {
+            "(" | "{" | "[" | "<" => depth += 1,
+            ")" | "}" | "]" | ">" => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    if j >= code_indices.len() || j + 1 >= code_indices.len() {
+        return Vec::new();
+    }
+    // Iterable runs until the loop-body `{` (or end of line).
+    let rhs_start = tokens[code_indices[j + 1]].start;
+    let mut rhs_end = src[rhs_start..]
+        .find('\n')
+        .map(|o| rhs_start + o)
+        .unwrap_or(src.len());
+    let mut scope_end = scope.1;
+    let mut k = j + 1;
+    while k < code_indices.len() {
+        let t = &tokens[code_indices[k]];
+        if t.text == "{" {
+            rhs_end = t.start;
+            if let Some(&close_ci) = brace_matches.get(&k) {
+                if close_ci < code_indices.len() {
+                    scope_end = tokens[code_indices[close_ci]].end;
+                }
+            }
+            break;
+        }
+        if t.start >= rhs_end {
+            break;
+        }
+        k += 1;
+    }
+    let rhs_expr = clean_rhs(src[rhs_start..rhs_end].trim());
+    let pat_start = tokens[code_indices[pat_start_ci]].start;
+    let pat_end = tokens[code_indices[j]].start;
+    let pattern_text = &src[pat_start..pat_end];
+    let mut bindings = collect_pattern_bindings(
+        src,
+        tokens,
+        code_indices,
+        pat_start_ci,
+        j,
+        pattern_text,
+        &rhs_expr,
+        tokens[code_indices[for_ci]].start,
+        rhs_end,
+        (scope.0, scope_end),
+    );
+    for b in &mut bindings {
+        // A plain `for x in xs` binds the element itself; collect_pattern_bindings
+        // leaves pattern None there, which is exactly the element semantics
+        // resolved in workspace inference (`for` bindings store the iterable).
+        b.pattern = b.pattern.take().or_else(|| Some("elem".to_string()));
+    }
+    bindings
+}
+
+fn parse_match_arm_bindings(
+    src: &str,
+    tokens: &[Token],
+    code_indices: &[usize],
+    arrow_ci: usize,
+    scope: (usize, usize),
+) -> Vec<LocalBinding> {
+    let arrow_start = tokens[code_indices[arrow_ci]].start;
+    let line_start = src[..arrow_start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    // Pattern tokens are on the same line before `=>`.
+    let mut first_ci = arrow_ci;
+    while first_ci > 0 && tokens[code_indices[first_ci - 1]].start >= line_start {
+        first_ci -= 1;
+    }
+    if first_ci >= arrow_ci {
+        return Vec::new();
+    }
+    // Scrutinee: text between the nearest preceding `match` and its `{`.
+    let mut match_ci = None;
+    let mut m = first_ci;
+    while m > 0 {
+        m -= 1;
+        if tokens[code_indices[m]].text == "match" {
+            match_ci = Some(m);
+            break;
+        }
+    }
+    let Some(match_ci) = match_ci else {
+        return Vec::new();
+    };
+    let scrut_start = tokens[code_indices[match_ci]].end;
+    let mut brace_start = arrow_start;
+    let mut k = match_ci + 1;
+    while k < first_ci {
+        if tokens[code_indices[k]].text == "{" {
+            brace_start = tokens[code_indices[k]].start;
+            break;
+        }
+        k += 1;
+    }
+    let rhs_expr = clean_rhs(src[scrut_start..brace_start].trim());
+    let pattern_text = &src[tokens[code_indices[first_ci]].start..arrow_start];
+    collect_pattern_bindings(
+        src,
+        tokens,
+        code_indices,
+        first_ci,
+        arrow_ci,
+        pattern_text,
+        &rhs_expr,
+        tokens[code_indices[first_ci]].start,
+        tokens[code_indices[arrow_ci]].end,
+        scope,
+    )
+}
+
+/// Whether the brace enclosing the `=>` at `arrow_ci` is a match/catch
+/// brace: the token before it is `catch`, or scanning backwards at depth 0
+/// reaches `match` before any statement boundary.
+fn enclosing_is_match_or_catch(tokens: &[Token], code_indices: &[usize], arrow_ci: usize) -> bool {
+    let mut depth = 0i32;
+    let mut j = arrow_ci;
+    let mut open_ci = None;
+    while j > 0 {
+        j -= 1;
+        let t = &tokens[code_indices[j]];
+        if t.text == "}" {
+            depth += 1;
+        } else if t.text == "{" {
+            if depth == 0 {
+                open_ci = Some(j);
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let Some(open_ci) = open_ci else { return false };
+    if open_ci == 0 {
+        return false;
+    }
+    if tokens[code_indices[open_ci - 1]].text == "catch" {
+        return true;
+    }
+    let mut d = 0i32;
+    let mut k = open_ci;
+    while k > 0 {
+        k -= 1;
+        let t = &tokens[code_indices[k]];
+        match t.text.as_str() {
+            ")" | "}" | "]" => d += 1,
+            "(" | "{" | "[" => {
+                if d == 0 {
+                    return false;
+                }
+                d -= 1;
+            }
+            ";" if d == 0 => return false,
+            "match" if d == 0 && t.kind == TokenKind::Ident => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn prev_code_text<'a>(tokens: &'a [Token], code_indices: &[usize], ci: usize) -> Option<&'a str> {
+    if ci == 0 {
+        return None;
+    }
+    Some(tokens[code_indices[ci - 1]].text.as_str())
+}
+
+/// Brace-closure parameters `{ x => ... }`, `{ (x: T) -> R => ... }`:
+/// bindings with pattern `closure:<param_index>`, start at the `{` token
+/// (workspace inference recovers the enclosing call from there), scope is
+/// the closure brace pair.
+fn parse_closure_binding(
+    src: &str,
+    tokens: &[Token],
+    code_indices: &[usize],
+    arrow_ci: usize,
+    brace_matches: &std::collections::HashMap<usize, usize>,
+) -> Vec<LocalBinding> {
+    // Enclosing `{` (code index) via backward brace scan.
+    let mut depth = 0i32;
+    let mut open_ci = None;
+    let mut j = arrow_ci;
+    while j > 0 {
+        j -= 1;
+        let t = &tokens[code_indices[j]];
+        if t.text == "}" {
+            depth += 1;
+        } else if t.text == "{" {
+            if depth == 0 {
+                open_ci = Some(j);
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let Some(open_ci) = open_ci else {
+        return Vec::new();
+    };
+    let open_tok = &tokens[code_indices[open_ci]];
+    let scope_end = brace_matches
+        .get(&open_ci)
+        .and_then(|&cci| tokens.get(code_indices[cci]))
+        .map(|t| t.end)
+        .unwrap_or(src.len());
+    let arrow_tok = &tokens[code_indices[arrow_ci]];
+    // Parenthesized header `{ (x: T) -> R => … }`: params live inside the parens.
+    let param_from = open_ci + 1;
+    let mut param_to = arrow_ci;
+    if param_from < arrow_ci && tokens[code_indices[param_from]].text == "(" {
+        param_to = skip_balanced(tokens, code_indices, param_from, "(", ")");
+    }
+    let mut out = Vec::new();
+    let mut param_idx = 0usize;
+    let mut k = param_from;
+    while k < param_to && k < code_indices.len() {
+        let t = &tokens[code_indices[k]];
+        if t.text == "mut" || t.text == "move" {
+            k += 1;
+            continue;
+        }
+        if matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent)
+            && t.text != "_"
+            && t.text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+        {
+            let mut explicit_type = None;
+            if k + 1 < param_to && tokens[code_indices[k + 1]].text == ":" {
+                let ty_start = k + 2;
+                let mut m = ty_start;
+                let mut d = 0i32;
+                while m < param_to {
+                    let tt = &tokens[code_indices[m]];
+                    match tt.text.as_str() {
+                        "(" | "{" | "[" | "<" => d += 1,
+                        ")" | "}" | "]" | ">" => {
+                            if d == 0 {
+                                break;
+                            }
+                            d -= 1;
+                        }
+                        "," if d == 0 => break,
+                        _ => {}
+                    }
+                    m += 1;
+                }
+                if m > ty_start {
+                    explicit_type = Some(
+                        src[tokens[code_indices[ty_start]].start..tokens[code_indices[m - 1]].end]
+                            .trim()
+                            .to_string(),
+                    );
+                }
+                k = m;
+            } else {
+                k += 1;
+            }
+            out.push(LocalBinding {
+                name: t.text.clone(),
+                explicit_type: explicit_type.clone(),
+                inferred_type: explicit_type,
+                pattern: Some(format!("closure:{param_idx}")),
+                rhs_expr: String::new(),
+                start: open_tok.start,
+                end: arrow_tok.end,
+                name_start: t.start,
+                name_end: t.end,
+                scope_start: open_tok.start,
+                scope_end,
+            });
+            param_idx += 1;
+            continue;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Legacy pipe closures `|x| body` / `|x: T| -> R { … }`: bindings only in
+/// argument position (previous significant token is `(` or `,`), so `||`
+/// and or-patterns are left alone.
+fn parse_pipe_closure_binding(
+    src: &str,
+    tokens: &[Token],
+    code_indices: &[usize],
+    pipe_ci: usize,
+    scope: (usize, usize),
+    brace_matches: &std::collections::HashMap<usize, usize>,
+) -> Vec<LocalBinding> {
+    match prev_code_text(tokens, code_indices, pipe_ci) {
+        Some("(") | Some(",") => {}
+        _ => return Vec::new(),
+    }
+    // Closing `|` at nesting depth 0.
+    let mut depth = 0i32;
+    let mut close_ci = None;
+    let mut j = pipe_ci + 1;
+    while j < code_indices.len() {
+        let t = &tokens[code_indices[j]];
+        match t.text.as_str() {
+            "(" | "{" | "[" | "<" => depth += 1,
+            ")" | "}" | "]" | ">" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            "|" if depth == 0 => {
+                close_ci = Some(j);
+                break;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let Some(close_ci) = close_ci else {
+        return Vec::new();
+    };
+    // Scope: following `{ … }` body if present, else the enclosing scope.
+    let mut scope_end = scope.1;
+    let mut k = close_ci + 1;
+    while k < code_indices.len() && k < close_ci + 12 && tokens[code_indices[k]].text != "{" {
+        k += 1;
+    }
+    if k < code_indices.len() && k < close_ci + 12 && tokens[code_indices[k]].text == "{" {
+        if let Some(&cci) = brace_matches.get(&k) {
+            if cci < code_indices.len() {
+                scope_end = tokens[code_indices[cci]].end;
+            }
+        }
+    }
+    let pipe_tok = &tokens[code_indices[pipe_ci]];
+    let mut out = Vec::new();
+    let mut param_idx = 0usize;
+    let mut k = pipe_ci + 1;
+    while k < close_ci {
+        let t = &tokens[code_indices[k]];
+        if t.text == "mut" || t.text == "move" {
+            k += 1;
+            continue;
+        }
+        if matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent)
+            && t.text != "_"
+            && t.text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+        {
+            let mut explicit_type = None;
+            if k + 1 < close_ci && tokens[code_indices[k + 1]].text == ":" {
+                let ty_start = k + 2;
+                let mut m = ty_start;
+                while m < close_ci && tokens[code_indices[m]].text != "," {
+                    m += 1;
+                }
+                if m > ty_start {
+                    explicit_type = Some(
+                        src[tokens[code_indices[ty_start]].start..tokens[code_indices[m - 1]].end]
+                            .trim()
+                            .to_string(),
+                    );
+                }
+                k = m;
+            } else {
+                k += 1;
+            }
+            out.push(LocalBinding {
+                name: t.text.clone(),
+                explicit_type: explicit_type.clone(),
+                inferred_type: explicit_type,
+                pattern: Some(format!("closure:{param_idx}")),
+                rhs_expr: String::new(),
+                start: pipe_tok.start,
+                end: tokens[code_indices[close_ci]].end,
+                name_start: t.start,
+                name_end: t.end,
+                scope_start: pipe_tok.start,
+                scope_end,
+            });
+            param_idx += 1;
+            continue;
+        }
+        k += 1;
+    }
+    out
 }
 
 pub fn infer_literal_type(expr: &str) -> Option<String> {
@@ -1971,6 +2566,21 @@ pub fn infer_literal_type(expr: &str) -> Option<String> {
             .all(|c| c.is_ascii_hexdigit() || matches!(c, '_' | 'x' | 'X' | 'b' | 'B' | 'o' | 'O'))
         {
             return Some("i64".to_string());
+        }
+    }
+    // Tuple literal `(1, "x")` / parenthesized `(expr)`
+    if e.starts_with('(') && e.ends_with(')') && !e.contains("->") {
+        let inner = &e[1..e.len() - 1];
+        let parts = crate::stdsig::split_top_level(inner);
+        if parts.len() > 1 {
+            let tys: Option<Vec<String>> = parts.iter().map(|p| infer_literal_type(p)).collect();
+            if let Some(tys) = tys {
+                return Some(format!("({})", tys.join(", ")));
+            }
+            return None;
+        }
+        if parts.len() == 1 {
+            return infer_literal_type(&parts[0]);
         }
     }
     // Struct literal `Point { x: 1, y: 2 }`

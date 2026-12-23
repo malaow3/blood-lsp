@@ -71,8 +71,43 @@ pub fn provide_local_hover(
         }
     }
 
-    // 2. Qualified stdlib path hover (`std.sys.Fs.read_text`, `std.sys.Host`, ...)
+    // 2. Qualified stdlib path hover (`std.sys.Fs.read_text`, `std.sys.Host`, ...).
+    // Bare prelude names (`Map`, `Vec`, …) resolve through their `std.` path.
     if let Some((qpath, q_start, q_end)) = qualified_path_at_offset(&doc.text, offset) {
+        let bare_std = if qpath.contains('.') {
+            None
+        } else {
+            workspace
+                .std_sig(&format!("std.{qpath}"))
+                .map(|sig| format!("```blood\n{}\n```", sig.signature))
+                .or_else(|| {
+                    lookup_std_entry(&format!("std.{qpath}")).map(|entry| {
+                        format!(
+                            "```blood\n{}: {}\n```\n\n{}",
+                            entry.path, entry.detail, entry.doc
+                        )
+                    })
+                })
+        };
+        if let Some(value) = bare_std {
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: Some(doc.parsed.range_for(&doc.text, q_start, q_end)),
+            });
+        }
+        if let Some(sig) = workspace.std_sig(&qpath) {
+            let value = format!("```blood\n{}\n```", sig.signature);
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: Some(doc.parsed.range_for(&doc.text, q_start, q_end)),
+            });
+        }
         if let Some(entry) = lookup_std_entry(&qpath) {
             let value = format!(
                 "```blood\n{}: {}\n```\n\n{}",
@@ -152,14 +187,52 @@ pub fn provide_local_hover(
                         range: Some(range),
                     });
                 }
+                let recv_base = crate::workspace::receiver_base_name(&rec_ty);
+                if let Some(sig) = workspace.std_method_sig(&recv_base, &word) {
+                    let value = format!("```blood\n{}\n```", sig.signature);
+                    return Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value,
+                        }),
+                        range: Some(range),
+                    });
+                }
             }
         }
     }
 
+    provide_binding_or_decl_hover(workspace, doc, &word, offset, range)
+}
+
+/// Hover for symbols defined in the current workspace overlay: locals,
+/// parameters, and workspace declarations. The server consults this
+/// *before* upstream `blood lsp`, whose definition index is a snapshot
+/// that lags buffer edits - for a function defined seconds ago upstream
+/// answers with a stale neighbouring declaration or nothing at all,
+/// while the overlay (reparsed on every `didChange`) is current.
+pub fn provide_fresh_hover(
+    workspace: &crate::workspace::Workspace,
+    doc: &DocumentState,
+    pos: Position,
+) -> Option<Hover> {
+    let offset = doc.parsed.line_index.position_to_offset(&doc.text, pos);
+    let (word, w_start, w_end) = word_at_offset(&doc.text, offset)?;
+    let range = doc.parsed.range_for(&doc.text, w_start, w_end);
+    provide_binding_or_decl_hover(workspace, doc, &word, offset, range)
+}
+
+fn provide_binding_or_decl_hover(
+    workspace: &crate::workspace::Workspace,
+    doc: &DocumentState,
+    word: &str,
+    offset: usize,
+    range: tower_lsp::lsp_types::Range,
+) -> Option<Hover> {
     // 5. Local variable hover
-    if let Some(local) = doc.parsed.find_local_at(&word, offset) {
+    if let Some(local) = doc.parsed.find_local_at(word, offset) {
         let ty = workspace
-            .infer_expr_type(doc, &word, offset)
+            .infer_expr_type(doc, word, offset)
             .unwrap_or_else(|| "unknown".to_string());
         let value = format!("```blood\nlet {}: {}\n```", local.name, ty);
         return Some(Hover {
@@ -194,7 +267,7 @@ pub fn provide_local_hover(
     }
 
     // 7. Workspace declaration hover
-    if let Some((_, decl)) = workspace.find_decls_by_name(&word, Some(&doc.uri)).first() {
+    if let Some((_, decl)) = workspace.find_decls_by_name(word, Some(&doc.uri)).first() {
         return Some(decl_hover(decl, range));
     }
 
@@ -222,5 +295,32 @@ fn decl_hover(decl: &crate::parser::Decl, range: tower_lsp::lsp_types::Range) ->
             value: md,
         }),
         range: Some(range),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Workspace;
+    use tower_lsp::lsp_types::Url;
+
+    #[test]
+    fn bare_prelude_type_hover_resolves_to_std() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/hover.blood").unwrap();
+        let src =
+            "namespace demo\n\npub fn demo() {\n    let m = Map.new()\n    let v = Vec.new()\n}\n";
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        for (needle, want) in [("Map.new", "std.Map"), ("Vec.new", "std.Vec")] {
+            let off = src.find(needle).unwrap() + 1;
+            let pos = doc.parsed.line_index.offset_to_position(&doc.text, off);
+            let hover = provide_local_hover(&ws, &doc, pos).expect("hover");
+            let text = match hover.contents {
+                HoverContents::Markup(m) => m.value,
+                _ => panic!("markup expected"),
+            };
+            assert!(text.contains(want), "{needle}: {text}");
+        }
     }
 }

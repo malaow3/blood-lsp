@@ -401,3 +401,126 @@ fn hybrid_mode_with_real_blood_compiler_when_available() {
 
     lsp.shutdown();
 }
+
+/// Local inference must resolve qualified std calls (via signatures loaded
+/// from `blood map --sig 'std.*'` in the background at startup), `for`
+/// loop variables, and field access - in standalone mode, where upstream
+/// `blood lsp` cannot answer for locals at all.
+#[test]
+fn hover_and_inlay_infer_stdlib_and_loop_types() {
+    let blood_bin = std::env::var_os("HOME")
+        .map(|h| Path::new(&h).join(".blood/bin/blood"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| Path::new("blood").to_path_buf());
+    let has_blood = Command::new(&blood_bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_blood {
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("demo.blood");
+    let src = r#"namespace demo
+
+pub struct Service {
+    pub name: str,
+    pub port: u64,
+}
+
+pub fn services() -> Vec<Service> {
+    Vec.new<Service>()
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError } {
+    let cwd = std.sys.cwd()?
+    for s in services() {
+        let nm = s.name
+    }
+}
+"#;
+    std::fs::write(&file_path, src).unwrap();
+    let root_uri = Url::from_file_path(dir.path()).unwrap().to_string();
+    let file_uri = Url::from_file_path(&file_path).unwrap().to_string();
+
+    let mut lsp = LspHarness::spawn(
+        &["--no-upstream", "--blood-bin", blood_bin.to_str().unwrap()],
+        dir.path(),
+    );
+    let _ = lsp.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {}
+        }),
+    );
+    lsp.notify("initialized", json!({}));
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": file_uri,
+                "languageId": "blood",
+                "version": 1,
+                "text": src
+            }
+        }),
+    );
+
+    // Signature loading runs on a background thread; poll hover on the
+    // `cwd` binding until it resolves (line 12 is `let cwd = …`).
+    let mut cwd_hover = String::new();
+    for _ in 0..50 {
+        let hover = lsp.request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": file_uri },
+                "position": { "line": 12, "character": 9 }
+            }),
+        );
+        cwd_hover = hover["result"]["contents"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if cwd_hover.contains("let cwd: str") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(
+        cwd_hover.contains("let cwd: str"),
+        "expected inferred `let cwd: str`, got: {cwd_hover}"
+    );
+
+    let hints = lsp.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": file_uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 20, "character": 0 }
+            }
+        }),
+    );
+    let labels: Vec<String> = hints["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| match &h["label"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect(),
+            other => other.to_string(),
+        })
+        .collect();
+    assert!(labels.iter().any(|l| l == ": str"), "hints: {labels:?}");
+    assert!(
+        labels.iter().any(|l| l == ": Service"),
+        "for-loop variable should infer Service, hints: {labels:?}"
+    );
+
+    lsp.shutdown();
+}

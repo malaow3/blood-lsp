@@ -46,10 +46,12 @@ pub struct BloodLanguageServer {
 
 impl BloodLanguageServer {
     pub fn new(client: Client, config: ServerConfig) -> Self {
+        let workspace = Workspace::new();
+        workspace.set_blood_bin(config.blood_bin.clone());
         Self {
             client,
             config: RwLock::new(config),
-            workspace: Arc::new(Workspace::new()),
+            workspace: Arc::new(workspace),
             upstream: RwLock::new(None),
         }
     }
@@ -65,6 +67,7 @@ impl BloodLanguageServer {
         if let Some(bin) = root.pointer("/executablePath").and_then(Value::as_str) {
             if !bin.trim().is_empty() {
                 cfg.blood_bin = bin.to_string();
+                self.workspace.set_blood_bin(bin);
             }
         }
         if let Some(enabled) = root.pointer("/codeLens/enable").and_then(Value::as_bool) {
@@ -102,6 +105,13 @@ impl LanguageServer for BloodLanguageServer {
 
         if let Some(ref path) = root_path {
             self.workspace.index_root(path);
+        }
+
+        // Load compiler std signatures in the background for local inference
+        // (hover/inlay for locals and qualified std calls).
+        {
+            let ws = self.workspace.clone();
+            std::thread::spawn(move || ws.load_std_sigs());
         }
 
         let cfg = self.config.read().await.clone();
@@ -296,7 +306,18 @@ impl LanguageServer for BloodLanguageServer {
             }
         }
 
-        // 1. Try compiler-exact hover from upstream `blood lsp` first
+        // 1. Fresh overlay symbols first: upstream's definition index is a
+        // startup snapshot and answers stale neighbours for symbols defined
+        // or changed since startup. Locals/params/workspace decls from the
+        // current buffer beat a stale upstream answer; stdlib and other
+        // compiler-exact hovers still fall through to upstream below.
+        if let Some(doc) = self.workspace.get(uri) {
+            if let Some(h) = hover::provide_fresh_hover(&self.workspace, &doc, pos) {
+                return Ok(Some(h));
+            }
+        }
+
+        // 2. Try compiler-exact hover from upstream `blood lsp`
         if let Some(up) = self.upstream().await {
             if let Some(resp) = up
                 .request(
@@ -329,6 +350,15 @@ impl LanguageServer for BloodLanguageServer {
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
+
+        // Local first for the same freshness reason as hover: upstream may
+        // answer an empty result for a symbol defined after its snapshot,
+        // which would shadow the correct local declaration in the overlay.
+        if let Some(doc) = self.workspace.get(uri) {
+            if let Some(loc) = navigation::provide_local_definition(&self.workspace, &doc, pos) {
+                return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+            }
+        }
 
         if let Some(up) = self.upstream().await {
             if let Some(resp) = up
@@ -391,6 +421,15 @@ impl LanguageServer for BloodLanguageServer {
         &self,
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
+        // Fresh overlay symbols beat upstream's startup snapshot (which
+        // misses functions defined after startup).
+        if let Some(doc) = self.workspace.get(&params.text_document.uri) {
+            let syms = navigation::provide_local_document_symbols(&doc);
+            if !syms.is_empty() {
+                return Ok(Some(DocumentSymbolResponse::Nested(syms)));
+            }
+        }
+
         if let Some(up) = self.upstream().await {
             if let Some(resp) = up
                 .request(
